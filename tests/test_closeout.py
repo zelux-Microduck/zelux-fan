@@ -12,6 +12,64 @@ fanctl = fixtures.fanctl
 
 
 class CloseoutTests(unittest.TestCase):
+    def test_pwm_direction_mapping_and_logical_readback(self):
+        channel = self.controller.fans[0]
+        for inverse in (False, True):
+            channel.active_low = inverse
+            for pct in (0, 30, 60, 100):
+                with self.subTest(inverse=inverse, pct=pct):
+                    expected = round((100 - pct if inverse else pct) * channel.period_ns / 100)
+                    self.assertEqual(channel.duty_for_pct(pct), expected)
+                    channel.apply(channel.duty_for_pct(pct))
+                    self.assertEqual(channel.read_duty(), expected)
+                    self.assertEqual(channel.pct(), pct)
+
+    def test_direction_update_persistence_raw_duty_and_rollback(self):
+        ctrl = self.controller
+        ctrl.handle({"op": "set", "instance_id": "cooling-main", "pct": 60})
+        instance = {**ctrl.inventory["instances"][0], "active_low": True}
+        result = ctrl.handle({"op": "update", "instance_id": "cooling-main", "instance": instance})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(ctrl.fans[0].pct(), 60)
+        self.assertEqual(ctrl.fans[0].read_duty(), round(ctrl.fans[0].period_ns * .4))
+        restarted = fanctl.Controller({"fan": {"inventory_file": str(ctrl.inventory_file)}})
+        self.assertTrue(restarted.fans[0].active_low)
+        result = ctrl.handle({"op": "set", "instance_id": "cooling-main",
+                              "duty": round(ctrl.fans[0].period_ns * .2)})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(ctrl.fans[0].pct(), 80)
+        with patch.object(ctrl, "_save_inventory", side_effect=RuntimeError("disk full")):
+            result = ctrl.handle({"op": "update", "instance_id": "cooling-main",
+                                  "instance": {**instance, "active_low": False}})
+        self.assertFalse(result["ok"])
+        self.assertTrue(ctrl.fans[0].active_low)
+        self.assertEqual(ctrl.fans[0].pct(), 80)
+        invalid = ctrl._inventory_copy()
+        invalid["instances"][0]["active_low"] = "false"
+        with self.assertRaisesRegex(ValueError, "active_low must be boolean"):
+            ctrl._validate_inventory(invalid)
+
+    def test_mixed_directions_auto_curve_and_selftest(self):
+        ctrl = self.controller
+        self._sysfs_channel(fanctl.PWM_ROOT, 1)
+        inverse = {**ctrl.inventory["instances"][0], "id": "inverse",
+                   "pwm": {"chip": 0, "channel": 1}, "active_low": True}
+        result = ctrl.handle({"op": "create", "instance": inverse})
+        self.assertTrue(result["ok"], result)
+        ctrl.curve = [(30, 30), (80, 100)]
+        for temperature, pct in ((30, 30), (80, 100)):
+            with patch.object(fanctl, "read_max_temp", return_value=temperature):
+                ctrl.to_auto()
+            self.assertEqual([f.pct() for f in ctrl.fans], [pct, pct])
+            self.assertEqual(ctrl.fans[0].read_duty(), ctrl.fans[0].duty_for_pct(pct))
+            self.assertEqual(ctrl.fans[1].read_duty(), ctrl.fans[1].duty_for_pct(pct))
+        channel = ctrl.fans[1]
+        ctrl._apply_index(1, 60)
+        with patch.object(channel, "apply", wraps=channel.apply) as apply, patch.object(fanctl.time, "sleep"):
+            ctrl.selftest(1)
+        self.assertEqual(apply.call_args_list[0].args, (0,))
+        self.assertEqual(channel.pct(), 60)
+
     def test_board_identity_variants_and_rejections(self):
         for model, compatible, expected in [
             ("Radxa ZERO 3", ["radxa,zero3", "rockchip,rk3566"], True),

@@ -393,6 +393,7 @@ class PwmChannel:
         self.chip = clamp_int(spec.get("chip"), -1, 255, -1)
         self.channel = clamp_int(spec.get("channel"), -1, 255, -1)
         self.pin_id = str(spec.get("pin_id") or "")
+        self.active_low = spec.get("active_low", False)
         self.period_ns = period_ns
         self.pulses_per_rev = clamp_int(spec.get("pulses_per_rev"), 1, 16, PULSES_PER_REV)
         self._path: Path | None = None
@@ -612,9 +613,17 @@ class PwmChannel:
     def read_duty(self) -> int:
         return self._read_int("duty_cycle", self._duty)
 
-    def pct(self) -> int:
+    def duty_for_pct(self, pct: Any) -> int:
+        logical = clamp_pct(pct)
+        return pct_to_duty(100 - logical if self.active_low else logical, self.period_ns)
+
+    def pct_from_duty(self, duty: int) -> int:
         period = max(1, self.period_ns)
-        return int(round(max(0, min(period, self.read_duty())) * 100.0 / period))
+        raw = int(round(max(0, min(period, duty)) * 100.0 / period))
+        return 100 - raw if self.active_low else raw
+
+    def pct(self) -> int:
+        return self.pct_from_duty(self.read_duty())
 
     def rpm(self) -> int | None:
         """只有带测速线的风扇才有值；没有就返回 None（不猜，不写 0）。"""
@@ -651,6 +660,7 @@ class PwmChannel:
         return {"id": self.id, "name": self.name, "pwm": self.pwm, "gpio": self.gpio,
                 "chip": self.chip, "channel": self.channel, "tach": self.tach or None,
                 "pulses_per_rev": self.pulses_per_rev,
+                "active_low": self.active_low,
                 "period_ns": self.period_ns, "duty": self.read_duty(), "pct": self.pct(),
                 **self.cached_rpm(), "path": str(node) if node else None,
                 "hardware_available": node is not None,
@@ -832,7 +842,7 @@ class Controller:
                 "chip": pwm["chip"], "channel": pwm["channel"],
                 "pin_id": instance.get("pwm_pin") or "",
                 "tach": instance.get("tach_gpio") or 0,
-                "period_ns": instance["period_ns"],
+                "period_ns": instance["period_ns"], "active_low": instance.get("active_low", False),
                 "pulses_per_rev": instance.get("pulses_per_rev", PULSES_PER_REV)}
 
     @staticmethod
@@ -920,6 +930,7 @@ class Controller:
                               "driver_id": "zelux.fan.radxa-pwm", "enabled": True,
                               "pwm": {"chip": item.chip, "channel": item.channel},
                               "period_ns": item.period_ns,
+                              "active_low": item.active_low,
                               "tach_gpio": item.tach or None,
                               "pulses_per_rev": clamp_int(spec.get("pulses_per_rev"), 1, 16, PULSES_PER_REV)})
         return {"schema": "zelux.fan-inventory/v1",
@@ -966,6 +977,8 @@ class Controller:
                 raise ValueError(f"fan {identifier}: unsupported driver_id")
             if not isinstance(item.get("enabled"), bool):
                 raise ValueError(f"fan {identifier}: enabled must be boolean")
+            if not isinstance(item.get("active_low", False), bool):
+                raise ValueError(f"fan {identifier}: active_low must be boolean")
             pwm = item.get("pwm")
             if not isinstance(pwm, dict):
                 raise ValueError(f"fan {identifier}: pwm mapping is required")
@@ -1059,7 +1072,7 @@ class Controller:
                 self.fans.append(channel)
                 try:
                     safe_pct = self.last_pct if self.last_pct is not None else self.default_pct
-                    channel.apply(pct_to_duty(safe_pct, channel.period_ns))
+                    channel.apply(channel.duty_for_pct(safe_pct))
                 except Exception as exc:
                     self.fans.remove(channel)
                     rollback = [item for item in self.inventory["instances"] if item["id"] != instance["id"]]
@@ -1092,7 +1105,7 @@ class Controller:
                 result = active.release()
                 if not result.get("ok"):
                     try:
-                        active.apply(pct_to_duty(previous_pct, active.period_ns))
+                        active.apply(active.duty_for_pct(previous_pct))
                     except Exception:
                         pass
                     raise FanBusyError(f"释放实例 {identifier} 失败：{result.get('error', 'unknown error')}")
@@ -1103,7 +1116,7 @@ class Controller:
             except Exception as persist_error:
                 if active:
                     try:
-                        active.apply(pct_to_duty(previous_pct, active.period_ns))
+                        active.apply(active.duty_for_pct(previous_pct))
                     except Exception as restore_error:
                         raise RuntimeError(f"清单保存失败：{persist_error}；无法恢复实例输出：{restore_error}") from None
                 raise
@@ -1143,7 +1156,7 @@ class Controller:
             released: list[dict] = []
             # Handle same PWM resource with tach config change
             if same_resource and current:
-                previous_properties = (current.name, current.tach, current.period_ns, current.pulses_per_rev)
+                previous_properties = (current.name, current.tach, current.period_ns, current.pulses_per_rev, current.active_low)
                 old_tach = current.tach
                 old_tach_owned = old_tach in _TACH_EXPORTED_BY_US if old_tach else False
                 # Release old tach if it changed and was owned by us
@@ -1153,6 +1166,7 @@ class Controller:
                     if not tach_result.get("ok"):
                         raise FanBusyError(f"无法释放旧测速 GPIO：{tach_result.get('error')}")
                 # Update channel properties
+                current.active_low = instance.get("active_low", False)
                 current.name = instance["name"]
                 current.tach = new_tach
                 current._rpm_sample = (None, None, "not_sampled")
@@ -1161,12 +1175,12 @@ class Controller:
                 # Tach ownership is tracked via _TACH_EXPORTED_BY_US module set after successful export in measure_hz.
                 # Do NOT infer ownership here based on GPIO existence - preexisting GPIO is not owned by us.
                 try:
-                    current.apply(pct_to_duty(previous_pct, current.period_ns))
+                    current.apply(current.duty_for_pct(previous_pct))
                     saved = self._persist_instances(candidate["instances"])
                 except Exception as update_error:
-                    current.name, current.tach, current.period_ns, current.pulses_per_rev = previous_properties
+                    current.name, current.tach, current.period_ns, current.pulses_per_rev, current.active_low = previous_properties
                     try:
-                        current.apply(pct_to_duty(previous_pct, current.period_ns))
+                        current.apply(current.duty_for_pct(previous_pct))
                     except Exception as restore_error:
                         raise RuntimeError(f"更新失败：{update_error}；恢复输出失败：{restore_error}") from None
                     raise
@@ -1177,7 +1191,7 @@ class Controller:
                 released.extend(release_result.get("resources", []))
                 if not release_result.get("ok"):
                     try:
-                        current.apply(pct_to_duty(previous_pct, current.period_ns))
+                        current.apply(current.duty_for_pct(previous_pct))
                     except Exception as restore_error:
                         raise FanBusyError(f"禁用实例 {identifier} 失败：{release_result.get('error')}；恢复失败：{restore_error}") from None
                     raise FanBusyError(f"禁用实例 {identifier} 失败：{release_result.get('error')}")
@@ -1187,7 +1201,7 @@ class Controller:
                 except Exception as persist_error:
                     self.fans.append(current)
                     try:
-                        current.apply(pct_to_duty(previous_pct, current.period_ns))
+                        current.apply(current.duty_for_pct(previous_pct))
                     except Exception as restore_error:
                         raise RuntimeError(f"清单保存失败：{persist_error}；恢复输出失败：{restore_error}") from None
                     raise
@@ -1205,7 +1219,7 @@ class Controller:
                 if replacement:
                     try:
                         safe_pct = self.last_pct if self.last_pct is not None else self.default_pct
-                        replacement.apply(pct_to_duty(safe_pct, replacement.period_ns))
+                        replacement.apply(replacement.duty_for_pct(safe_pct))
                         self.fans.append(replacement)
                     except Exception as exc:
                         details = self._rollback_update(previous_inventory, replacement)
@@ -1229,7 +1243,7 @@ class Controller:
             try:
                 if replacement:
                     safe_pct = self.last_pct if self.last_pct is not None else self.default_pct
-                    replacement.apply(pct_to_duty(safe_pct, replacement.period_ns))
+                    replacement.apply(replacement.duty_for_pct(safe_pct))
                     self.fans.append(replacement)
             except Exception as exc:
                 details = self._rollback_update(previous_inventory, replacement, current, previous_pct)
@@ -1253,7 +1267,7 @@ class Controller:
             if current not in self.fans:
                 self.fans.append(current)
             try:
-                current.apply(pct_to_duty(previous_pct, current.period_ns))
+                current.apply(current.duty_for_pct(previous_pct))
             except Exception as exc:
                 errors.append(f"旧输出恢复失败：{exc}")
         return "；".join(errors) + "；请检查清单和硬件" if errors else "配置已回滚"
@@ -1279,7 +1293,7 @@ class Controller:
 
     def _apply_index(self, idx: int, pct: int) -> dict:
         fan = self.fans[idx]
-        duty = pct_to_duty(pct, fan.period_ns)
+        duty = fan.duty_for_pct(pct)
         duty = fan.apply(duty)
         return {"index": idx, "name": fan.name, "pct": fan.pct(), "duty": duty,
                 "period": fan.period_ns}
@@ -1414,7 +1428,7 @@ class Controller:
                                                  "pwm": {"chip": fan.chip, "channel": fan.channel}})
                 if fan.path() is None:
                     fan.export()
-                fan.apply(pct_to_duty(safe, fan.period_ns))
+                fan.apply(fan.duty_for_pct(safe))
                 log.info("%s -> %d%%（开机兜底）", fan.name, safe)
             except Exception as exc:
                 log.warning("%s 初始调速失败：%s", fan.name, exc)
@@ -1431,14 +1445,14 @@ class Controller:
                 errors = []
                 rpm = None
                 try:
-                    fan.apply(fan.period_ns)
+                    fan.apply(fan.duty_for_pct(100))
                     time.sleep(1.0)
                     rpm = fan.rpm()
                 except Exception as exc:
                     errors.append(f"自检失败：{exc}")
                 finally:
                     try:
-                        fan.apply(pct_to_duty(prev, fan.period_ns))
+                        fan.apply(fan.duty_for_pct(prev))
                     except Exception as exc:
                         errors.append(f"恢复原输出失败：{exc}")
                 if errors:
@@ -1550,8 +1564,7 @@ class Controller:
             if req.get("pct") is not None:
                 pct = clamp_pct(req.get("pct"))
             elif req.get("duty") is not None:
-                pct = int(round(max(0, min(fan.period_ns, int(req["duty"]))) * 100.0
-                                / max(1, fan.period_ns)))
+                pct = fan.pct_from_duty(int(req["duty"]))
             else:
                 # 只给设备标识不给值：宁可报错，也不要误设转速。
                 return {"ok": False, "error": "set 需要 pct（0–100）或 duty"}
