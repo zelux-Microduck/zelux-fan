@@ -622,6 +622,7 @@ class SocketContractTests(unittest.TestCase):
                 # Config with explicit empty string
                 config = {"fan": {
                     "socket_group": "",
+                    "inventory_file": str(Path(tmp) / "inventory.json"),
                     "channel": [{"id": "cooling-main", "name": "Main", "pwm": -1,
                                  "chip": 0, "channel": 0, "tach": 0}],
                 }}
