@@ -12,6 +12,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
+      - uses: actions/checkout@v4
+        with:
+          repository: zelux-Microduck/zelux-device-image
+          ref: 9c3e29070cef5679c8bd1013b6b5d4e3b8f1e861
+          path: zelux-device-image
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
