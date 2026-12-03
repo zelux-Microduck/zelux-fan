@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -19,7 +20,7 @@ class HatBindingTests(unittest.TestCase):
         tree = root / "proc/device-tree"
         tree.mkdir(parents=True)
         (tree / "compatible").write_bytes(b"xunlong,orangepi-zero3w\0arm,sun60iw2p1\0")
-        image = Path(__file__).resolve().parents[2] / "zelux-device-image"
+        image = Path(os.environ.get("ZELUX_DEVICE_IMAGE_ROOT", Path(__file__).resolve().parents[2] / "zelux-device-image"))
         spec = importlib.util.spec_from_file_location("fan_hat_test_catalog", image / "overlay/usr/local/lib/zelux/hardware_catalog.py")
         catalog = importlib.util.module_from_spec(spec); spec.loader.exec_module(catalog)
         profiles = image / "profiles"

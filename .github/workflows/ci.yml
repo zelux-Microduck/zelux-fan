@@ -23,6 +23,8 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Validate service syntax and all fake-sysfs/socket contracts
+        env:
+          ZELUX_DEVICE_IMAGE_ROOT: ${{ github.workspace }}/zelux-device-image
         run: |
           python -c "import ast; from pathlib import Path; ast.parse(Path('fanctl').read_text())"
           bash -n install.sh
