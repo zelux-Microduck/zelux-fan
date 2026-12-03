@@ -15,7 +15,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: zelux-Microduck/zelux-device-image
-          ref: 9c3e29070cef5679c8bd1013b6b5d4e3b8f1e861
+          token: ${{ secrets.ZELUX_CI_READ_TOKEN || github.token }}
+          ref: feedb22f65266fa2d13b34423e2efb18194b85a6
           path: zelux-device-image
           persist-credentials: false
       - uses: actions/setup-python@v5
