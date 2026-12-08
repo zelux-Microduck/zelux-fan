@@ -229,7 +229,8 @@ sudo ./uninstall.sh --purge    # 连配置一起删
 
 ```
 zelux-fan/
-├── fanctl                  ← 主程序（Python，单文件，零依赖）
+├── fanctl                  ← 风扇服务和命令行客户端（Python 标准库）
+├── pwm_runtime.py          ← 只读识别主控、引脚复用和 PWM 通道
 ├── fanctl.toml             ← 配置模板（装到 /etc/fanctl.toml）
 ├── fanctl.service          ← systemd 单元
 ├── install.sh              ← 一键安装

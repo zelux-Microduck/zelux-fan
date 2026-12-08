@@ -83,7 +83,7 @@ class CloseoutTests(unittest.TestCase):
             ("Radxa ZERO 3", [], False), ("", [], False),
         ]:
             with self.subTest(model=model, compatible=compatible):
-                self.assertEqual(fanctl.is_zero3w(model, compatible), expected)
+                self.assertEqual(fanctl.pwm_runtime.is_zero3w(model, compatible), expected)
 
     setUp = fixtures.SocketContractTests.setUp
     tearDown = fixtures.SocketContractTests.tearDown
@@ -147,34 +147,28 @@ class CloseoutTests(unittest.TestCase):
     def test_pwm_readiness_maps_controller_by_device_identity(self):
         channel = self.controller.fans[0]
         (channel.path().parent / "npwm").write_text("1")
-        original_resolve = fanctl.Path.resolve
-        def resolve(path, *args, **kwargs):
-            if path.name == "device":
-                return fanctl.Path("/sys/devices/platform/fe700010.pwm")
-            if path.name == "of_node":
-                return fanctl.Path("/proc/device-tree/pwm13")
-            if path.name == "pwm13":
-                return fanctl.Path("/proc/device-tree/pwm13")
-            return original_resolve(path, *args, **kwargs)
-        original_read_bytes = fanctl.Path.read_bytes
-        board_model = b"Radxa ZERO 3\0"
-        def read_bytes(path):
-            if path.name == "model" and path.parent.name == "device-tree":
-                return board_model
-            if path.name == "compatible" and path.parent.name == "device-tree":
-                return b"radxa,zero3-aic8800ds2\0rockchip,rk3566\0"
-            if path.parent.name == "__symbols__" and path.name == "pwm13":
-                return b"/pwm13"
-            return original_read_bytes(path)
-        original_exists = fanctl.Path.exists
-        def exists(path):
-            return True if path.name == "model" and path.parent.name == "device-tree" else original_exists(path)
-        with patch.object(fanctl, "_pinmux_active", return_value=True), \
-             patch.object(fanctl.Path, "resolve", resolve), \
-             patch.object(fanctl.Path, "read_bytes", read_bytes), \
-             patch.object(fanctl.Path, "exists", exists):
+        tree = Path(self._tmp.name) / "device-tree"
+        symbols = tree / "__symbols__"
+        symbols.mkdir(parents=True)
+        ctrl = tree / "pwm13"
+        group = tree / "pins13"
+        ctrl.mkdir()
+        group.mkdir()
+        (tree / "model").write_bytes(b"Radxa ZERO 3\0")
+        (tree / "compatible").write_bytes(b"radxa,zero3-aic8800ds2\0rockchip,rk3566\0")
+        (symbols / "pwm13").write_bytes(b"/pwm13\0")
+        (symbols / "pwm13m1_pins").write_bytes(b"/pins13\0")
+        (ctrl / "status").write_bytes(b"okay\0")
+        (ctrl / "pinctrl-names").write_bytes(b"active\0")
+        (ctrl / "pinctrl-0").write_bytes(b"\0\0\0\x12")
+        (group / "phandle").write_bytes(b"\0\0\0\x12")
+        device = tree.parent / "fe700010.pwm"
+        device.mkdir()
+        (device / "of_node").symlink_to(ctrl, target_is_directory=True)
+        (channel.path().parent / "device").symlink_to(device, target_is_directory=True)
+        with patch.object(fanctl, "DEVICE_TREE", tree):
             result = self.controller._pwm_readiness()
-            board_model = b"Radxa ZERO 3E\0"
+            (tree / "model").write_bytes(b"Radxa ZERO 3E\0")
             unsupported = self.controller._pwm_readiness()
         self.assertEqual(unsupported["state"], "unsupported_board")
         self.assertFalse(any(pin["ready"] for pin in unsupported["mapped_pins"]))
@@ -184,6 +178,15 @@ class CloseoutTests(unittest.TestCase):
         self.assertTrue(pin["ready"])
         self.assertEqual(pin["device"], "fe700010.pwm")
         self.assertFalse(next(p for p in result["mapped_pins"] if p["pin"] == 21)["registered"])
+
+    def test_boot_mapping_failure_keeps_channel_out_of_thermal_and_tach_loops(self):
+        fan = self.controller.fans[0]
+        fan.pin_id = "test-pin"
+        with patch.object(self.controller, "_validate_physical_pin", side_effect=fanctl.FanBusyError("changed")), \
+             patch.object(fan, "apply", side_effect=AssertionError("unverified PWM")):
+            self.controller.boot_apply()
+        self.assertNotIn(fan, self.controller.fans)
+        self.assertEqual(self.controller.status()["topology_blocked"][fan.id], "changed")
 
     def test_zero_period_is_initialized_before_duty(self):
         channel = self.controller.fans[0]
@@ -220,7 +223,9 @@ class CloseoutTests(unittest.TestCase):
         instance = {"id": "conflict", "name": "Conflict", "driver_id": "zelux.fan.radxa-pwm",
                     "enabled": True, "pwm_pin": "radxa-zero3w-pin21-pwm12-m1",
                     "pwm": {"chip": 1, "channel": 0}, "period_ns": 40000, "tach_gpio": 149}
-        with patch.object(self.controller, "_make_instance", side_effect=AssertionError("hardware access")):
+        mapped = {"mapped_pins": [{"id": instance["pwm_pin"], "gpio": 149}]}
+        with patch.object(fanctl.Controller, "_pwm_readiness", return_value=mapped), \
+             patch.object(self.controller, "_make_instance", side_effect=AssertionError("hardware access")):
             result = self.controller.handle({"op": "create", "instance": instance})
         self.assertFalse(result["ok"])
         self.assertIn("冲突", result["error"])

@@ -46,7 +46,7 @@ if [ -f /etc/systemd/system/zelux-fand.service ]; then
 fi
 say "环境检查"
 miss=0
-for f in "$HERE/fanctl" "$HERE/fanctl.toml" "$HERE/fanctl.service"; do
+for f in "$HERE/fanctl" "$HERE/pwm_runtime.py" "$HERE/fanctl.toml" "$HERE/fanctl.service"; do
   [ -f "$f" ] || { warn "缺文件：$f"; miss=1; }
 done
 [ "$miss" = 0 ] || die "安装包不完整（应该和 install.sh 在同一目录）"
@@ -71,6 +71,7 @@ fi
 
 # ---------- 装文件 ----------
 say "安装 fanctl -> $BIN"
+run "install -D -m 0644 '$HERE/pwm_runtime.py' /usr/local/lib/zelux-fan/pwm_runtime.py"
 run "install -m 0755 '$HERE/fanctl' '$BIN'"
 
 if [ -f "$CONF" ]; then
@@ -95,7 +96,7 @@ fi
 if [ "$HAS_SYSTEMD" = 0 ]; then
   warn "这台机器没有 systemd（或不是 PID1）——不启动服务，改用命令行后台跑"
   say "手动启动：sudo fanctl --auto &"
-  say "        或写进你自己的 rc / supervisor；fanctl 是单文件，不依赖 systemd"
+  say "        或写进你自己的 rc / supervisor，fanctl 可以独立运行"
 elif [ "$DO_START" = 1 ]; then
   say "systemctl daemon-reload"
   run "systemctl daemon-reload"

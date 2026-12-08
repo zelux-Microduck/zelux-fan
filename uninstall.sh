@@ -28,11 +28,16 @@ run() { if [ "$DRY" = 1 ]; then echo "    [dry] $*"; else eval "$@"; fi; }
 
 [ "$(id -u)" = 0 ] || [ "$DRY" = 1 ] || { echo "需要 root：请用 sudo"; exit 1; }
 
-# 卸载前先给个安全风速，别让风扇停在 0（拔了服务又没人管最热）
+# The Device Image owns the CLI wrapper when installed.
+if [ -e /etc/systemd/system/zelux-fand.service ]; then
+  echo "检测到 Device Image 风扇服务，请使用 Device Image 管理风扇组件。"
+  exit 1
+fi
+
+# Let each configured instance use its thermal curve before stopping the service.
 if [ "$DRY" = 0 ] && command -v "$BIN" >/dev/null 2>&1; then
-  say "卸载前把风扇恢复到默认安全风速"
-  "$BIN" --set 0 60 >/dev/null 2>&1 || true
-  "$BIN" --set 1 60 >/dev/null 2>&1 || true
+  say "卸载前按现有风扇清单恢复自动温控"
+  "$BIN" --once '{"op":"auto"}' >/dev/null 2>&1 || true
 fi
 
 HAS_SYSTEMD=0
@@ -54,6 +59,7 @@ run "rm -f '$UNIT'"
 
 say "删除 $BIN"
 run "rm -f '$BIN'"
+run "rm -f /usr/local/lib/zelux-fan/pwm_runtime.py"
 
 if [ "$PURGE" = 1 ]; then
   say "删除 $CONF（--purge）"

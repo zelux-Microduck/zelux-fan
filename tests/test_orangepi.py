@@ -80,6 +80,18 @@ class OrangePiTests(unittest.TestCase):
         self.assertEqual(result["state"], "unsupported_board")
         self.assertFalse(any(pin["ready"] for pin in result["mapped_pins"]))
 
+    def test_conflicting_model_and_ambiguous_controller_cannot_authorize_output(self):
+        (self.tree / "model").write_bytes(b"Radxa ZERO 3W\0")
+        self.assertEqual(fanctl.Controller._pwm_readiness()["state"], "unsupported_board")
+        (self.tree / "model").write_bytes(b"Orange Pi Zero 3W\0")
+        chip = self.pwm / "pwmchip8"
+        (chip / "device").mkdir(parents=True)
+        (chip / "device/of_node").symlink_to(self.tree / "soc/pwm@2527000", target_is_directory=True)
+        (chip / "npwm").write_text("10")
+        pin, = fanctl.Controller._pwm_readiness()["mapped_pins"]
+        self.assertFalse(pin["ready"])
+        self.assertIsNone(pin["chip"])
+
 
 if __name__ == "__main__":
     unittest.main()

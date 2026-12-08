@@ -61,6 +61,73 @@ class HatBindingTests(unittest.TestCase):
         self.assertEqual(restarted.fans, [])
         self.assertTrue(restarted.inventory["instances"][0]["enabled"])
         self.assertIn("cooling-main", restarted.status()["topology_blocked"])
+        with patch.object(restarted, "_hat_catalog", return_value=(catalog, profiles, root)), \
+             patch.object(restarted, "_pwm_readiness", return_value=readiness):
+            request = {"op": "enable", "instance_id": "cooling-main"}
+            self.assertFalse(restarted.handle(request)["ok"])
+            (root / "proc/device-tree/compatible").write_bytes(b"xunlong,orangepi-zero3w\0arm,sun60iw2p1\0")
+            self.assertTrue(restarted.handle(request)["ok"])
+        self.assertEqual([ch.id for ch in restarted.fans], ["cooling-main"])
+        self.assertFalse(restarted.status()["topology_blocked"])
+
+    def test_running_bound_fan_rejects_same_channel_tach_change_before_output(self):
+        catalog, profiles, root, readiness, instance = self.prepare()
+        request = {"op": "update", "instance_id": instance["id"],
+                   "instance": {**instance, "tach_gpio": 123}}
+        before = self.controller._inventory_copy()
+        with patch.object(self.controller, "_hat_catalog", return_value=(catalog, profiles, root)), \
+             patch.object(self.controller, "_pwm_readiness", return_value=readiness), \
+             patch.object(self.controller.fans[0], "apply", side_effect=AssertionError("PWM write")):
+            result = self.controller.handle(request)
+        self.assertFalse(result["ok"], result)
+        self.assertIn("绑定期间", result["error"])
+        self.assertEqual(self.controller.inventory, before)
+
+    def test_socket_delete_and_electrical_changes_require_unbinding_first(self):
+        _, _, _, _, instance = self.prepare()
+        ctrl = self.controller
+        ctrl._persist_instances([instance])
+        delete = {"op": "delete", "instance_id": instance["id"], "confirm": True}
+        updates = ({"pwm": {"chip": 7, "channel": 0}}, {"pwm_pin": "other"}, {"tach_gpio": 9},
+                   {"period_ns": 50000}, {"pulses_per_rev": 4}, {"active_low": True})
+        for enabled in (True, False):
+            if not enabled:
+                with patch.object(ctrl, "_validate_hat_binding", side_effect=AssertionError("live binding check")), \
+                     patch.object(ctrl, "_pwm_readiness", side_effect=AssertionError("pinmux probe")):
+                    self.assertTrue(ctrl.handle({"op": "disable", "instance_id": instance["id"]})["ok"])
+            before = ctrl._inventory_copy()
+            self.assertEqual(ctrl.handle(delete).get("code"), "resource_busy")
+            for changes in updates:
+                for new_enabled in (True, False):
+                    with self.subTest(enabled=enabled, new_enabled=new_enabled, changes=changes):
+                        result = ctrl.handle({"op": "update", "instance_id": instance["id"],
+                                              "instance": {**instance, "enabled": new_enabled, **changes}})
+                        self.assertEqual(result.get("code"), "resource_busy")
+                        self.assertEqual(ctrl.inventory, before)
+        # Hardware apply may compensate a create_disabled before a topology has
+        # been committed. Deleting an unbound disabled instance must still work.
+        topology = json.loads(ctrl.topology_file.read_text())
+        topology["bindings"] = []
+        ctrl.topology_file.write_text(json.dumps(topology))
+        self.assertTrue(ctrl.handle(delete)["ok"])
+        self.assertFalse(ctrl.inventory["instances"])
+        new_id = "staged-fan"
+        created = ctrl.handle({"op": "create", "instance": {**instance, "id": new_id, "enabled": False}})
+        self.assertTrue(created["ok"])
+        self.assertTrue(ctrl.handle({**delete, "instance_id": new_id})["ok"])
+
+    def test_restart_with_changed_pwm_gpio_allows_explicit_disable(self):
+        _, _, _, readiness, instance = self.prepare()
+        readiness["mapped_pins"][0]["gpio"] = 155
+        instance["tach_gpio"] = 155
+        self.controller._persist_instances([instance])
+        with patch.object(fanctl.Controller, "_pwm_readiness", return_value=readiness):
+            ctrl = fanctl.Controller({"fan": {"inventory_file": str(self.controller.inventory_file),
+                                              "topology_file": str(self.controller.topology_file)}})
+            self.assertFalse(ctrl.fans)
+            self.assertIn("冲突", ctrl.status()["topology_blocked"][instance["id"]])
+            self.assertTrue(ctrl.handle({"op": "disable", "instance_id": instance["id"]})["ok"])
+            self.assertFalse(ctrl.inventory["instances"][0]["enabled"])
 
     def test_unbound_legacy_fan_does_not_infer_hat(self):
         self.assertFalse(self.controller._validate_hat_binding(self.controller.inventory["instances"][0]))

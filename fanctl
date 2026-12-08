@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """fanctl —— 按板卡档案配置的 Linux PWM 风扇实例控制。
 
-一个文件、零第三方依赖（只用 Python 标准库），插上就能按温度自动调速。
+使用 Python 标准库，运行时与设备树设置服务共用只读 PWM 引脚探测模块。
 
 它做三件事：
 1. **自动温控**（默认）：每 2 秒读一次 CPU 温度，套阶梯曲线算出转速百分比，
@@ -38,6 +38,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import fcntl
+import importlib.util
+import socket
+from contextlib import ExitStack
 import json
 import logging
 import math
@@ -51,16 +54,20 @@ from pathlib import Path
 from typing import Any
 
 
-def is_zero3w(model: str, compatible: list[str]) -> bool:
-    """Recognize upstream and legacy Armbian DT identities, never a generic SoC."""
-    name = "".join(c for c in model.lower() if c.isalnum())
-    ids = {c.lower() for c in compatible}
-    if "radxazero3e" in name or any("zero3e" in c.replace("-", "") for c in ids):
-        return False
-    boards = {"radxa,zero3", "radxa,zero3-aic8800ds2", "radxa,zero-3w"}
-    if ids:
-        return "rockchip,rk3566" in ids and bool(ids & boards)
-    return name == "radxazero3w"
+def _load_pwm_runtime():
+    # Integrated packages place the probe next to fanctl. Standalone installs keep
+    # the Python module out of PATH, under the private library directory.
+    runtime = Path(__file__).resolve().with_name("pwm_runtime.py")
+    if not runtime.is_file():
+        runtime = Path("/usr/local/lib/zelux-fan/pwm_runtime.py")
+    spec = importlib.util.spec_from_file_location("zelux_pwm_runtime", runtime)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+pwm_runtime = _load_pwm_runtime()
+
 
 try:                                  # grp 只有 Unix 有；没有它只是设不了 socket 的组
     import grp
@@ -69,6 +76,7 @@ except ImportError:                   # pragma: no cover
 
 # ---------------------------------------------------------------- 常量
 DEFAULT_CONFIG = Path("/etc/fanctl.toml")
+OUTPUT_LOCK = Path("/run/zelux-fan-controller.lock")
 DEFAULT_INVENTORY_FILE = '/var/lib/fanctl/inventory.json'
 PWM_ROOT = Path("/sys/class/pwm")
 GPIO_ROOT = Path("/sys/class/gpio")
@@ -122,41 +130,6 @@ def _persist_pwm_ownership() -> None:
         except OSError:
             pass
         raise
-
-
-def _pinmux_active(function: str) -> bool:
-    """Confirm the running DT controller references the expected pin group."""
-    symbols = {"PWM12_M1": ("pwm12", "pwm12m1_pins"),
-               "PWM13_M1": ("pwm13", "pwm13m1_pins"),
-               "PWM0_PE3": ("pwm0_0", "pwm0_0_pins_active")}
-    pair = symbols.get(function)
-    if not pair:
-        return False
-    tree = DEVICE_TREE
-    try:
-        paths = [(tree / "__symbols__" / name).read_bytes().decode("ascii").strip("\0\n")
-                 for name in pair]
-        if any(not p.startswith("/") or ".." in Path(p).parts for p in paths):
-            return False
-        controller, group = (tree / p.lstrip("/") for p in paths)
-        status = (controller / "status").read_bytes().decode("ascii").strip("\0\n")
-        refs = (controller / "pinctrl-0").read_bytes()
-        phandle = (group / "phandle").read_bytes()
-        names = (controller / "pinctrl-names").read_bytes().decode("ascii").split("\0")
-        if function == "PWM0_PE3":
-            if ((group / "pins").read_bytes().rstrip(b"\0") != b"PE3"
-                    or (group / "function").read_bytes().rstrip(b"\0") != b"pwm0_0"):
-                return False
-            rel = (tree / "__symbols__/pwm0").read_bytes().decode("ascii").strip("\0\n")
-            if not rel.startswith("/") or ".." in Path(rel).parts:
-                return False
-            parent = tree / rel.lstrip("/")
-            if (parent / "status").read_bytes().rstrip(b"\0") not in (b"okay", b"ok"):
-                return False
-        return (status in ("okay", "ok") and names[:1] == ["active"] and len(phandle) == 4
-                and len(refs) % 4 == 0 and phandle in [refs[i:i+4] for i in range(0, len(refs), 4)])
-    except OSError:
-        return False
 
 
 class FanBusyError(RuntimeError):
@@ -810,13 +783,17 @@ class Controller:
                 inventory = json.loads(self.inventory_file.read_text("utf-8"))
             except (OSError, ValueError) as exc:
                 raise RuntimeError(f"风扇实例清单不可读取，拒绝回退到默认引脚：{exc}") from None
-            self._validate_inventory(inventory)
+            self._validate_inventory(inventory, check_wiring=False)
+            conflicts = self._wiring_conflicts(inventory["instances"])
             specs = []
             for item in inventory["instances"]:
                 if not item["enabled"]:
                     continue
                 try:
-                    if self._validate_hat_binding(item):
+                    if item["id"] in conflicts:
+                        raise FanBusyError(conflicts[item["id"]])
+                    bound = self._validate_hat_binding(item)
+                    if bound or item.get("pwm_pin"):
                         self._validate_physical_pin(item)
                 except (ValueError, RuntimeError, OSError) as exc:
                     self.topology_blocked[item["id"]] = str(exc)
@@ -836,7 +813,7 @@ class Controller:
         self.inventory = inventory or self._legacy_inventory(specs)
         # Fail closed: validate the derived inventory before accepting it
         try:
-            self._validate_inventory(self.inventory)
+            self._validate_inventory(self.inventory, check_wiring=False)
         except (ValueError, FanBusyError) as exc:
             raise RuntimeError(f"Invalid fan inventory, cannot start: {exc}") from None
         # Tach ownership is tracked via _TACH_EXPORTED_BY_US module set after successful export in measure_hz.
@@ -875,102 +852,7 @@ class Controller:
 
     @staticmethod
     def _pwm_readiness() -> dict:
-        # RK3566 physical pin mappings are tied to controller MMIO identity,
-        # never to unstable pwmchip enumeration order.
-        profile = {
-            "id": "radxa-zero3w-rk3566-pwm.v1",
-            "pins": [
-                {"id": "radxa-zero3w-pin21-pwm12-m1", "label": "pin 21 · PWM12_M1",
-                 "pin": 21, "function": "PWM12_M1", "gpio": 149,
-                 "device": "fe700010.pwm", "channel": 0},
-                {"id": "radxa-zero3w-pin24-pwm13-m1", "label": "pin 24 · PWM13_M1",
-                 "pin": 24, "function": "PWM13_M1", "gpio": 150,
-                 "device": "fe700010.pwm", "channel": 0},
-            ]}
-        try:
-            compatible = DEVICE_TREE.joinpath("compatible").read_bytes().decode("ascii").strip("\0").split("\0")
-        except OSError:
-            compatible = []
-        orange = "xunlong,orangepi-zero3w" in compatible
-        if orange:
-            tach_gpio = None
-            # PE0 is line 4*32 on the main sun60iw2 pinctrl, not Radxa GPIO150.
-            for chip in GPIO_ROOT.glob("gpiochip*"):
-                try:
-                    if ((chip / "label").read_text().strip() == "2000000.pinctrl"
-                            and int((chip / "ngpio").read_text()) > 131):
-                        tach_gpio = int((chip / "base").read_text()) + 128
-                        break
-                except (OSError, ValueError):
-                    continue
-            profile = {"id": "orangepi-zero3w-armbian-sun60iw2-pwm.v1", "pins": [
-                {"id": "orangepi-zero3w-pin21-pwm0-pe3", "label": "pin 21 · PWM0 / PE3",
-                 "pin": 21, "function": "PWM0_PE3", "channel": 0,
-                 "tach_header_pin": 24, "tach_gpio": tach_gpio}]}
-        controllers = []
-        mapped = []
-        try:
-            for chip in sorted(PWM_ROOT.glob("pwmchip*"), key=lambda p: int(p.name[7:])):
-                device = (chip / "device").resolve()
-                of_node = (chip / "device" / "of_node").resolve()
-                try:
-                    of_name = (of_node / "name").read_bytes().decode("ascii", "ignore").strip("\0").lower()
-                except OSError:
-                    of_name = of_node.name.lower()
-                controllers.append({"chip": int(chip.name[7:]), "device": device.name,
-                                    "of_node": str(of_node), "of_name": of_name,
-                                    "npwm": int((chip / "npwm").read_text("ascii").strip())})
-            for pin in profile["pins"]:
-                symbol = "pwm0" if orange else "pwm12" if pin["function"] == "PWM12_M1" else "pwm13"
-                try:
-                    rel = (DEVICE_TREE / "__symbols__" / symbol).read_bytes().decode("ascii").strip("\0\n")
-                    if not rel.startswith("/") or ".." in Path(rel).parts:
-                        raise ValueError("invalid PWM device-tree symbol")
-                    expected_node = (DEVICE_TREE / rel.lstrip("/")).resolve()
-                except OSError:
-                    expected_node = None
-                controller = next((c for c in controllers if expected_node is not None
-                                   and c["of_node"] == str(expected_node)), None)
-                entry = {**pin, "device": controller["device"] if controller else None,
-                         "chip": controller["chip"] if controller else None,
-                         "ready": bool(controller and pin["channel"] < controller["npwm"]
-                                       and _pinmux_active(pin["function"])),
-                         "registered": controller is not None,
-                         "exported": bool(controller and (PWM_ROOT / f"pwmchip{controller['chip']}" / f"pwm{pin['channel']}").exists()),
-                         "pinctrl_active": _pinmux_active(pin["function"])}
-                mapped.append(entry)
-        except (OSError, ValueError, IndexError):
-            return {"profile": profile["id"], "state": "unknown", "controllers": [],
-                    "mapped_pins": [], "reason": "无法可靠读取 PWM 控制器映射"}
-        try:
-            board = (DEVICE_TREE / "model").read_bytes().decode("utf-8", "replace").strip("\0\n ")
-        except OSError:
-            board = ""
-        try:
-            compatible = [v for v in (DEVICE_TREE / "compatible").read_bytes().decode(
-                "utf-8", "replace").strip("\0").split("\0") if v]
-        except OSError:
-            compatible = []
-        supported_board = orange or is_zero3w(board, compatible)
-        if not supported_board:
-            for pin in mapped:
-                pin["ready"] = False
-        ready_count = sum(1 for pin in mapped if pin["ready"] and pin["registered"])
-        if not supported_board:
-            state = "unsupported_board"
-            reason = f"未识别受支持的板卡档案；不会猜测 PWM 引脚映射（model={board!r}, compatible={compatible!r}）"
-        elif ready_count:
-            state = "runtime_available"
-            reason = "至少一个 PWM 物理引脚的控制器与 pinmux 已就绪；fanctl 会在启用实例时 export"
-        else:
-            state = "overlay_required"
-            reason = "板卡可识别，但所选 PWM 控制器/通道未就绪；需要启用匹配的设备树配置并重启"
-        return {"profile": profile["id"], "board": board.strip(), "state": state,
-                "compatible": compatible,
-                "controllers": controllers, "channels": [], "mapped_pins": mapped,
-                "overlay_supported": False,
-                "hint": "控制器注册不等于物理引脚 pinmux 生效；需完成受控配置后才能创建实例" if not ready_count else "",
-                "reason": reason}
+        return pwm_runtime.probe(tree_root=DEVICE_TREE, pwm_root=PWM_ROOT, gpio_root=GPIO_ROOT)
 
     def _legacy_inventory(self, specs: list[dict]) -> dict:
         instances = []
@@ -989,7 +871,27 @@ class Controller:
                 "instances": instances}
 
     @staticmethod
-    def _validate_inventory(value: Any) -> None:
+    def _wiring_conflicts(instances: list[dict]) -> dict:
+        pins, conflicts = {}, {}
+        for item in instances:
+            pin_id = item.get("pwm_pin")
+            if pin_id:
+                if pin_id in pins:
+                    conflicts[pins[pin_id]] = conflicts[item["id"]] = f"PWM 物理引脚 {pin_id} 已被多个实例占用"
+                pins[pin_id] = item["id"]
+        if not pins or not any(item.get("tach_gpio") is not None for item in instances):
+            return conflicts
+        pwm_owner = {pin["gpio"]: pins[pin["id"]] for pin in Controller._pwm_readiness()["mapped_pins"]
+                     if pin["id"] in pins and pin.get("gpio") is not None}
+        for item in instances:
+            gpio = item.get("tach_gpio")
+            if gpio is not None and int(gpio) in pwm_owner:
+                reason = f"fan {item['id']}: 测速 GPIO{gpio} 与 PWM 物理引脚冲突，请选择独立 FG 引脚或留空"
+                conflicts[item["id"]] = conflicts[pwm_owner[int(gpio)]] = reason
+        return conflicts
+
+    @staticmethod
+    def _validate_inventory(value: Any, *, check_wiring=True) -> None:
         if not isinstance(value, dict) or value.get("schema") != "zelux.fan-inventory/v1":
             raise ValueError("fan inventory schema must be zelux.fan-inventory/v1")
         if value.get("mode") not in ("auto", "manual"):
@@ -998,20 +900,6 @@ class Controller:
             raise ValueError("default_pct must be an integer from 0 to 100")
         if not isinstance(value.get("curve"), list) or not isinstance(value.get("instances"), list):
             raise ValueError("fan curve and instances must be arrays")
-        physical_gpios = {"radxa-zero3w-pin21-pwm12-m1": 149,
-                          "radxa-zero3w-pin24-pwm13-m1": 150}
-        try:
-            if b"xunlong,orangepi-zero3w" in (DEVICE_TREE / "compatible").read_bytes().split(b"\0"):
-                physical_gpios = {}
-                for chip in GPIO_ROOT.glob("gpiochip*"):
-                    if ((chip / "label").read_text().strip() == "2000000.pinctrl"
-                            and int((chip / "ngpio").read_text()) > 131):
-                        physical_gpios["orangepi-zero3w-pin21-pwm0-pe3"] = int((chip / "base").read_text()) + 131
-                        break
-        except (OSError, ValueError):
-            pass
-        pwm_gpios = {physical_gpios[item.get("pwm_pin")] for item in value["instances"]
-                     if isinstance(item, dict) and item.get("pwm_pin") in physical_gpios}
         for point in value["curve"]:
             if (not isinstance(point, list) or len(point) != 2
                     or not isinstance(point[0], (int, float)) or not -10 <= point[0] <= 120
@@ -1039,6 +927,8 @@ class Controller:
                 raise ValueError(f"fan {identifier}: enabled must be boolean")
             if not isinstance(item.get("active_low", False), bool):
                 raise ValueError(f"fan {identifier}: active_low must be boolean")
+            if item.get("pwm_pin") is not None and not isinstance(item["pwm_pin"], str):
+                raise ValueError(f"fan {identifier}: pwm_pin must be a physical pin ID")
             pwm = item.get("pwm")
             if not isinstance(pwm, dict):
                 raise ValueError(f"fan {identifier}: pwm mapping is required")
@@ -1058,14 +948,18 @@ class Controller:
             gpio = item.get("tach_gpio")
             if gpio is not None:
                 gpio = int(gpio)
-                if gpio in pwm_gpios:
-                    raise FanBusyError(f"fan {identifier}: 测速 GPIO{gpio} 与 PWM 物理引脚冲突，请选择独立 FG 引脚或留空")
                 if not 0 <= gpio <= 65535 or gpio in tach:
                     raise FanBusyError(f"fan {identifier}: tach GPIO is invalid or already assigned")
                 tach.add(gpio)
+        if check_wiring:
+            conflicts = Controller._wiring_conflicts(value["instances"])
+            if conflicts:
+                raise FanBusyError(next(iter(conflicts.values())))
 
     def _save_inventory(self, inventory: dict) -> None:
-        self._validate_inventory(inventory)
+        # Saving a previously accepted configuration (e.g. disabling a fan) never
+        # requires the old physical mapping to remain available.
+        self._validate_inventory(inventory, check_wiring=False)
         self.inventory_file.parent.mkdir(parents=True, exist_ok=True)
         temp = self.inventory_file.with_name(self.inventory_file.name + ".tmp")
         data = json.dumps(inventory, ensure_ascii=False, indent=2) + "\n"
@@ -1092,7 +986,6 @@ class Controller:
             return None
         self._validate_hat_binding(instance)
         self._validate_physical_pin(instance)
-        self.topology_blocked.pop(instance["id"], None)
         spec = self._instance_spec(instance)
         channel = PwmChannel(spec, spec["period_ns"])
         try:
@@ -1103,15 +996,25 @@ class Controller:
         # Do NOT infer ownership here based on GPIO existence - preexisting GPIO is not owned by us.
         return channel
 
-    def _validate_hat_binding(self, instance):
-        """Read-only restart/enable guard; never infer HAT from a legacy pin number."""
-        if not self.topology_file.exists():
-            return False
+    def _stored_binding(self, identifier):
         try:
             stored = json.loads(self.topology_file.read_text("utf-8"))
-            binding = next((b for b in stored.get("bindings", []) if b["device_id"] == instance["id"]), None)
-            if not binding:
-                return False
+            if stored["schema"] != "zelux.hardware-topology/v1" or not isinstance(stored["bindings"], list):
+                raise ValueError("无效 HAT 拓扑")
+            binding = next((b for b in stored["bindings"] if b["device_id"] == identifier), None)
+            return (stored, binding) if binding is not None else None
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise FanBusyError(f"无法核验 HAT 绑定：{exc}") from None
+
+    def _validate_hat_binding(self, instance):
+        """Read-only restart/enable guard; never infer HAT from a legacy pin number."""
+        saved = self._stored_binding(instance["id"])
+        if saved is None:
+            return False
+        stored, binding = saved
+        try:
             catalog, profiles, root = self._hat_catalog()
             board = catalog.detect_board(profiles / "boards", root)
             catalog.require_board(board)
@@ -1123,24 +1026,19 @@ class Controller:
             runtime = catalog.runtime_route(route, self._pwm_readiness().get("mapped_pins", []), root)
             if instance.get("pwm_pin") != runtime["pwm_pin"] or instance.get("tach_gpio") != runtime["tach_gpio"] or any(
                     instance.get("pwm", {}).get(k) != v for k, v in runtime["pwm"].items() if k != "pin_id"):
-                raise ValueError("J7 运行资源映射变化，禁止沿用旧 PWM/GPIO 编号")
+                raise ValueError(f"{binding['connector']} 运行资源映射变化，禁止沿用旧 PWM/GPIO 编号")
             return True
         except Exception as exc:
             raise FanBusyError("HAT 绑定未通过运行验证：" + str(exc)) from None
 
     @staticmethod
     def _hat_catalog():
-        import importlib.util
         library = Path("/usr/local/lib/zelux/hardware_catalog.py")
-        if not library.exists():
-            library = Path(__file__).resolve().parent.parent / "zelux-device-image/overlay/usr/local/lib/zelux/hardware_catalog.py"
         spec = importlib.util.spec_from_file_location("fan_hardware_catalog", library)
         catalog = importlib.util.module_from_spec(spec); spec.loader.exec_module(catalog)
         profiles = Path("/usr/share/zelux")
         if not (profiles / "boards").exists():
-            if library == Path("/usr/local/lib/zelux/hardware_catalog.py"):
-                raise ValueError("HAT/Board catalogs are not installed")
-            profiles = library.parents[5] / "profiles"
+            raise ValueError("HAT/Board catalogs are not installed")
         return catalog, profiles, Path("/")
 
     def _validate_physical_pin(self, instance: dict) -> None:
@@ -1163,6 +1061,8 @@ class Controller:
                 raise ValueError("create requires an instance object")
             candidate["instances"].append(instance)
             self._validate_inventory(candidate)
+            if not instance["enabled"]:
+                self._validate_hat_binding(instance)
             channel = self._make_instance(instance)
             try:
                 saved = self._persist_instances(candidate["instances"])
@@ -1200,6 +1100,8 @@ class Controller:
             target = next((item for item in candidate["instances"] if item["id"] == identifier), None)
             if target is None:
                 raise ValueError(f"不存在风扇实例 {identifier!r}")
+            if self._stored_binding(identifier) is not None:
+                raise FanBusyError("风扇仍绑定 HAT 接口，请先禁用并解绑")
             active = next((fan for fan in self.fans if fan.id == identifier), None)
             released: list[dict] = []
             previous_pct = active.pct() if active else 0
@@ -1223,6 +1125,7 @@ class Controller:
                         raise RuntimeError(f"清单保存失败：{persist_error}；无法恢复实例输出：{restore_error}") from None
                 raise
             self.fans = [fan for fan in self.fans if fan.id != identifier]
+            self.topology_blocked.pop(identifier, None)
             self._manual_overrides.pop(identifier, None)
             return {"ok": True, "deleted": True, "instance_id": identifier,
                     "released": released, "inventory": saved}
@@ -1246,7 +1149,13 @@ class Controller:
             index = candidate["instances"].index(old)
             previous_inventory = self._inventory_copy()
             candidate["instances"][index] = instance
-            self._validate_inventory(candidate)
+            protected = ("pwm_pin", "pwm", "tach_gpio", "period_ns", "active_low", "pulses_per_rev")
+            defaults = {"active_low": False, "pulses_per_rev": PULSES_PER_REV}
+            changed = any(old.get(key, defaults.get(key)) != instance.get(key, defaults.get(key))
+                          for key in protected)
+            if changed and self._stored_binding(identifier) is not None:
+                raise FanBusyError("绑定期间不能更改风扇接线、极性、周期或测速参数，请先禁用并解绑")
+            self._validate_inventory(candidate, check_wiring=changed or instance.get("enabled") is not False)
             current = next((fan for fan in self.fans if fan.id == identifier), None)
             new_tach = int(instance.get("tach_gpio") or 0)
             was_enabled = bool(current)
@@ -1258,6 +1167,9 @@ class Controller:
             released: list[dict] = []
             # Handle same PWM resource with tach config change
             if same_resource and current:
+                self._validate_hat_binding(instance)
+                if current.pin_id or instance.get("pwm_pin"):
+                    self._validate_physical_pin(instance)
                 previous_properties = (current.name, current.tach, current.period_ns, current.pulses_per_rev, current.active_low)
                 old_tach = current.tach
                 old_tach_owned = old_tach in _TACH_EXPORTED_BY_US if old_tach else False
@@ -1279,6 +1191,7 @@ class Controller:
                 try:
                     current.apply(current.duty_for_pct(previous_pct))
                     saved = self._persist_instances(candidate["instances"])
+                    current.pin_id = instance.get("pwm_pin") or ""
                 except Exception as update_error:
                     current.name, current.tach, current.period_ns, current.pulses_per_rev, current.active_low = previous_properties
                     try:
@@ -1323,6 +1236,7 @@ class Controller:
                         safe_pct = self.last_pct if self.last_pct is not None else self.default_pct
                         replacement.apply(replacement.duty_for_pct(safe_pct))
                         self.fans.append(replacement)
+                        self.topology_blocked.pop(identifier, None)
                     except Exception as exc:
                         details = self._rollback_update(previous_inventory, replacement)
                         raise RuntimeError(f"启用新实例失败：{exc}；{details}") from None
@@ -1350,6 +1264,7 @@ class Controller:
             except Exception as exc:
                 details = self._rollback_update(previous_inventory, replacement, current, previous_pct)
                 raise RuntimeError(f"新实例未能启动：{exc}；{details}") from None
+            self.topology_blocked.pop(identifier, None)
             return {"ok": True, "instance": instance, "inventory": saved, "released": released}
 
     def _rollback_update(self, inventory: dict, replacement=None, current=None, previous_pct=0) -> str:
@@ -1523,7 +1438,7 @@ class Controller:
         """开机先给个安全风速。之后自动循环按温度接管，这里只是别让主控裸奔。"""
         safe = self.default_pct if not self.auto_enable else max(
             self.default_pct, curve_pct(read_max_temp(), self.curve, self.default_pct))
-        for fan in self.fans:
+        for fan in list(self.fans):
             try:
                 if fan.pin_id:
                     self._validate_physical_pin({"pwm_pin": fan.pin_id,
@@ -1532,6 +1447,10 @@ class Controller:
                     fan.export()
                 fan.apply(fan.duty_for_pct(safe))
                 log.info("%s -> %d%%（开机兜底）", fan.name, safe)
+            except FanBusyError as exc:
+                self.topology_blocked[fan.id] = str(exc)
+                self.fans.remove(fan)
+                log.error("风扇 %s 启动时映射失效：%s", fan.id, exc)
             except Exception as exc:
                 log.warning("%s 初始调速失败：%s", fan.name, exc)
         self.last_pct = safe
@@ -1688,7 +1607,7 @@ class Controller:
             old = next((item for item in current_inv if item["id"] == identifier), None)
             if old is None:
                 return {"ok": False, "error": f"不存在风扇实例 {identifier!r}"}
-            if old["enabled"]:
+            if old["enabled"] and any(fan.id == identifier for fan in self.fans):
                 return {"ok": True, "instance_id": identifier, "enabled": True, "note": "already enabled"}
             enabled_instance = {**old, "enabled": True}
             return self._update_instance(identifier, enabled_instance)
@@ -1874,60 +1793,81 @@ def main(argv: list[str]) -> int:
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(levelname)-7s %(name)s: %(message)s")
 
-    ctrl = Controller(load_config(Path(args.config)))
+    cfg = load_config(Path(args.config))
+    client = args.status or args.selftest or args.set or args.once is not None or args.stdin
+    fan = cfg.get("fan") or {}
+    try:
+        with ExitStack() as stack:
+            if client and as_bool(fan.get("socket_enable"), True):
+                conn = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+                conn.settimeout(60)
+                try:
+                    conn.connect(str(fan.get("socket") or "/run/fanctl/fan.sock"))
+                except (FileNotFoundError, ConnectionRefusedError):
+                    # A standalone invocation may operate with no service. The lock
+                    # below also covers service startup and socket-disabled auto mode.
+                    pass
+                else:
+                    stream = stack.enter_context(conn.makefile("rwb"))
 
-    euid = getattr(os, "geteuid", lambda: 0)()
-    if euid != 0:
-        # 只读操作（status）不拦，写操作会在 sysfs 上 EACCES 并给出人话
-        log.warning("当前不是 root：多半只能读，改不了 duty（请用 sudo）")
+                    def send(request):
+                        stream.write((json.dumps(request) + "\n").encode())
+                        stream.flush()
+                        line = stream.readline()
+                        if not line:
+                            raise OSError("风扇服务连接已关闭，请查询状态确认操作结果")
+                        return json.loads(line)
 
-    if args.status:
-        print(json.dumps(ctrl.status(), ensure_ascii=False, indent=2))
-        return 0
-    if args.selftest:
-        print(json.dumps(ctrl.selftest(), ensure_ascii=False, indent=2))
-        return 0
-    if args.set:
-        idx, pct = args.set
-        try:
-            res = ctrl.to_manual(int(idx), clamp_pct(pct))
-        except (ValueError, RuntimeError) as exc:
-            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
-            return 2
-        print(json.dumps(res, ensure_ascii=False, indent=2))
-        return 0
-    if args.once:
-        try:
-            req = json.loads(args.once)
-        except ValueError as exc:
-            print(json.dumps({"ok": False, "error": f"JSON 解析失败：{exc}"}, ensure_ascii=False))
-            return 2
-        print(json.dumps(safe_handle(ctrl, req), ensure_ascii=False, indent=2))
-        return 0
+                    return _client_commands(args, send)
+
+            lock = stack.enter_context(OUTPUT_LOCK.open("a"))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise FanBusyError("风扇输出已由其他风扇进程占用，请通过该服务的 socket 操作") from None
+            ctrl = Controller(cfg)
+            if client:
+                return _client_commands(args, lambda req: safe_handle(ctrl, req))
+            if args.auto:
+                print(json.dumps(ctrl.status(), ensure_ascii=False, indent=2))
+                try:
+                    asyncio.run(_auto_only(ctrl))
+                except KeyboardInterrupt:
+                    pass
+            else:
+                asyncio.run(run_service(ctrl))
+            return 0
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 2
+
+
+def _client_commands(args, send) -> int:
     if args.stdin:
         for line in sys.stdin:
-            line = line.strip()
-            if not line:
+            if not line.strip():
                 continue
             try:
-                req = json.loads(line)
+                request = json.loads(line)
             except ValueError as exc:
-                res = {"ok": False, "error": f"JSON 解析失败：{exc}"}
+                result = {"ok": False, "error": f"JSON 解析失败：{exc}"}
             else:
-                res = safe_handle(ctrl, req)
-            print(json.dumps(res, ensure_ascii=False), flush=True)
-        return 0
-    if args.auto:
-        print(json.dumps(ctrl.status(), ensure_ascii=False, indent=2))
-        try:
-            asyncio.run(_auto_only(ctrl))
-        except KeyboardInterrupt:
-            pass
+                result = send(request)
+            print(json.dumps(result, ensure_ascii=False), flush=True)
         return 0
 
-    # 默认 = --serve
-    asyncio.run(run_service(ctrl))
-    return 0
+    if args.status:
+        request = {"op": "status"}
+    elif args.selftest:
+        request = {"op": "selftest"}
+    elif args.set:
+        index, pct = args.set
+        request = {"op": "set", "index": int(index), "pct": clamp_pct(pct)}
+    else:
+        request = json.loads(args.once)
+    result = send(request)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 2 if args.set and result.get("ok") is False else 0
 
 
 async def _auto_only(ctrl: Controller) -> None:
