@@ -50,6 +50,29 @@ class HatBindingTests(unittest.TestCase):
             with self.assertRaises(fanctl.FanBusyError):
                 self.controller._validate_hat_binding(instance)
 
+    def test_j6_tach_binding_requires_pb4_even_on_same_controller_channel(self):
+        catalog, profiles, root, readiness, instance = self.prepare()
+        stored = json.loads(self.controller.topology_file.read_text())
+        stored["bindings"][0].update(connector="J6", tach=True)
+        self.controller.topology_file.write_text(json.dumps(stored))
+        gpio = root / "sys/class/gpio/gpiochip512"
+        gpio.mkdir(parents=True)
+        for name, value in (("base", "512"), ("ngpio", "352"), ("label", "2000000.pinctrl")):
+            (gpio / name).write_text(value)
+        pin7 = {"id": "orangepi-zero3w-pin7-pwm0-pb4", "ready": False, "chip": 0, "channel": 0}
+        readiness["mapped_pins"].append(pin7)
+        instance.update(pwm_pin=pin7["id"], tach_gpio=512 + 140)
+        with patch.object(self.controller, "_hat_catalog", return_value=(catalog, profiles, root)), \
+             patch.object(self.controller, "_pwm_readiness", return_value=readiness):
+            with self.assertRaisesRegex(fanctl.FanBusyError, "PWM 尚未就绪"):
+                self.controller._validate_hat_binding(instance)
+            readiness["mapped_pins"][0]["ready"] = False
+            pin7["ready"] = True
+            self.assertTrue(self.controller._validate_hat_binding(instance))
+            instance["tach_gpio"] = 512 + 128
+            with self.assertRaisesRegex(fanctl.FanBusyError, "映射变化"):
+                self.controller._validate_hat_binding(instance)
+
     def test_restart_blocks_only_bound_fan_and_preserves_inventory(self):
         catalog, profiles, root, readiness, instance = self.prepare()
         self.controller._save_inventory({**self.controller.inventory, "instances": [instance]})

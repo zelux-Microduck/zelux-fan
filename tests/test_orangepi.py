@@ -51,17 +51,23 @@ class OrangePiTests(unittest.TestCase):
     def test_mapping_resolves_controller_not_enumeration(self):
         result = fanctl.Controller._pwm_readiness()
         self.assertEqual(result["state"], "runtime_available")
-        pin, = result["mapped_pins"]
+        pin, alternative = result["mapped_pins"]
         self.assertEqual(pin["id"], "orangepi-zero3w-pin21-pwm0-pe3")
         self.assertEqual((pin["chip"], pin["channel"]), (7, 0))
         self.assertEqual(pin["tach_gpio"], 64 + 128)
+        self.assertFalse(alternative["ready"])
         self.assertFalse((self.pwm / "pwmchip7/pwm0").exists())
 
-    def test_default_pb4_mux_is_not_hat_ready(self):
+    def test_pb4_mux_selects_only_physical_pin7_on_shared_channel(self):
         (self.group / "pins").write_bytes(b"PB4\0")
         result = fanctl.Controller._pwm_readiness()
-        self.assertEqual(result["state"], "overlay_required")
-        self.assertFalse(result["mapped_pins"][0]["ready"])
+        self.assertEqual(result["state"], "runtime_available")
+        pin21, pin7 = result["mapped_pins"]
+        self.assertFalse(pin21["ready"])
+        self.assertTrue(pin7["ready"])
+        self.assertEqual(pin7["id"], "orangepi-zero3w-pin7-pwm0-pb4")
+        self.assertEqual((pin7["chip"], pin7["channel"], pin7["gpio"]), (7, 0, 64 + 36))
+        self.assertNotIn("tach_gpio", pin7)
 
     def test_disabled_channel_or_wrong_function_rejected(self):
         (self.channel / "status").write_bytes(b"disabled\0")
@@ -88,9 +94,9 @@ class OrangePiTests(unittest.TestCase):
         (chip / "device").mkdir(parents=True)
         (chip / "device/of_node").symlink_to(self.tree / "soc/pwm@2527000", target_is_directory=True)
         (chip / "npwm").write_text("10")
-        pin, = fanctl.Controller._pwm_readiness()["mapped_pins"]
-        self.assertFalse(pin["ready"])
-        self.assertIsNone(pin["chip"])
+        for pin in fanctl.Controller._pwm_readiness()["mapped_pins"]:
+            self.assertFalse(pin["ready"])
+            self.assertIsNone(pin["chip"])
 
 
 if __name__ == "__main__":

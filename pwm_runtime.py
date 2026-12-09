@@ -10,6 +10,11 @@ PIN_OVERLAYS = {
 }
 ORANGE_PINS = {
     "orangepi-zero3w-pin21-pwm0-pe3": (21, "PWM0_PE3", "pwm0_0", "pwm0_0_pins_active", "sun60i-a733-pwm0-pe3"),
+    "orangepi-zero3w-pin7-pwm0-pb4": (7, "PWM0_PB4", "pwm0_0", "pwm0_0_pins_active", "sun60i-a733-pwm0-pb4"),
+}
+ORANGE_PWM_LINES = {
+    "orangepi-zero3w-pin21-pwm0-pe3": ("PE3", 131),
+    "orangepi-zero3w-pin7-pwm0-pb4": ("PB4", 36),
 }
 
 
@@ -57,6 +62,14 @@ def gpio_number(root, label, offset):
     return matches[0] if len(matches) == 1 else None
 
 
+def orange_tach_fields(pin_id, gpio_root):
+    """Preserve the original pin 21 diagnostics. HAT bindings resolve FG via their catalog."""
+    if pin_id == "orangepi-zero3w-pin21-pwm0-pe3":
+        return {"tach_header_pin": 24, "tach_line": "PE0",
+                "tach_gpio": gpio_number(gpio_root, "2000000.pinctrl", 128)}
+    return {}
+
+
 def controllers(pwm_root):
     result = []
     for path in pwm_root.glob("pwmchip*"):
@@ -88,7 +101,8 @@ def tree_mapping(pin_id, tree, symbols, chips):
                   and ref in [refs[i:i + 4] for i in range(0, len(refs), 4)])
         if orange:
             active = (active and read_text(parent / "status") in ("ok", "okay")
-                      and read_text(pinctrl / "pins") == "PE3" and read_text(pinctrl / "function") == "pwm0_0")
+                      and read_text(pinctrl / "pins") == ORANGE_PWM_LINES[pin_id][0]
+                      and read_text(pinctrl / "function") == "pwm0_0")
     except OSError:
         active = False
     matching = [chip for chip in chips if chip["of_node"] == str(parent.resolve())]
@@ -111,14 +125,15 @@ def probe(*, tree_root, pwm_root, gpio_root, model_file=None):
         for identifier, (number, function, *_) in (ORANGE_PINS if orange else PIN_OVERLAYS).items():
             mapping = tree_mapping(identifier, tree, tree / "__symbols__", chips)
             chip = mapping.get("controller") or {}
-            label, offset = ("2000000.pinctrl", 131) if orange else ("gpio4", 22 if number == 24 else 21)
+            label, offset = (("2000000.pinctrl", ORANGE_PWM_LINES[identifier][1])
+                             if orange else ("gpio4", 22 if number == 24 else 21))
             line = gpio_number(gpio, label, offset)
             pin = {"id": identifier, "pin": number, "function": function, "label": f"pin {number} · {function}",
                    "gpio": line, "chip": chip.get("chip"), "device": chip.get("device"), "channel": 0,
                    "registered": bool(chip), "exported": chip.get("exported", False),
                    "ready": mapping["ready"], "pinctrl_active": mapping.get("pinctrl_active", False)}
             if orange:
-                pin.update(tach_header_pin=24, tach_line="PE0", tach_gpio=gpio_number(gpio, "2000000.pinctrl", 128))
+                pin.update(orange_tach_fields(identifier, gpio))
             pins.append(pin)
     ready = any(p["ready"] for p in pins)
     if not profile:
